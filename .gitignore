@@ -1,14 +1,35 @@
+# Node / Expo / TypeScript
 node_modules/
 .expo/
 dist/
 web-build/
 build-cli/
+coverage/
+*.tsbuildinfo
+.metro-health-check*
 npm-debug.*
+yarn-debug.*
+yarn-error.*
+*.log
+
+# Signing / mobile credentials
 *.jks
 *.p8
 *.p12
 *.key
 *.mobileprovision
 *.orig.*
-.DS_Store
+
+# Editors / IDEs
 .vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local environment
+.env
+.env*.local

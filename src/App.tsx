@@ -87,6 +87,7 @@ const App = () => {
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const todayWeekday = clockNow.getDay();
   const startHour = clockNow.getHours() + clockNow.getMinutes() / 60;
+  const todayDate = localDateString(0, clockNow); // same instant as todayWeekday/startHour
 
   useEffect(() => {
     const interval = setInterval(() => setClockNow(new Date()), 60_000);
@@ -143,12 +144,12 @@ const App = () => {
     : '';
 
   const model = useMemo(
-    () => calculateCircadianLevels(safeSchedule, todayWeekday, events, sleepLogs, startHour),
-    [safeSchedule, todayWeekday, events, sleepLogs, startHour],
+    () => calculateCircadianLevels(safeSchedule, todayWeekday, events, sleepLogs, startHour, todayDate),
+    [safeSchedule, todayWeekday, events, sleepLogs, startHour, todayDate],
   );
   const orderedEvents = useMemo(
-    () => [...events].sort((a, b) => eventAbsoluteHour(a, startHour) - eventAbsoluteHour(b, startHour)),
-    [events, startHour],
+    () => [...events].sort((a, b) => eventAbsoluteHour(a, startHour, todayDate) - eventAbsoluteHour(b, startHour, todayDate)),
+    [events, startHour, todayDate],
   );
   const chartWidth = Math.max(240, Math.min(700, windowWidth - 78));
 
@@ -203,9 +204,9 @@ const App = () => {
     };
 
     if (newEventType === 'nap') {
-      const start = eventAbsoluteHour(event, startHour);
+      const start = eventAbsoluteHour(event, startHour, todayDate);
       const end = start + (durationHours ?? 0);
-      const coreSleep = buildCoreSleepIntervals(safeSchedule, todayWeekday, sleepLogs)
+      const coreSleep = buildCoreSleepIntervals(safeSchedule, todayWeekday, sleepLogs, -8, 3, todayDate)
         .map((interval) => ({ start: interval.start - startHour, end: interval.end - startHour }));
       if (coreSleep.some((interval) => start < interval.end && end > interval.start)) {
         setEventError('This nap overlaps a scheduled sleep period. Change the time or duration.');
@@ -213,7 +214,7 @@ const App = () => {
       }
       const overlapsAnotherNap = events.some((existing) => {
         if (existing.type !== 'nap') return false;
-        const existingStart = eventAbsoluteHour(existing, startHour);
+        const existingStart = eventAbsoluteHour(existing, startHour, todayDate);
         const existingEnd = existingStart + (existing.durationHours ?? 0);
         return start < existingEnd && end > existingStart;
       });
@@ -279,6 +280,7 @@ const App = () => {
               events={events}
               sleepIntervals={model.sleepIntervals}
               startHour={startHour}
+              baseDate={todayDate}
               width={chartWidth}
             />
           </View>
@@ -353,7 +355,7 @@ const App = () => {
                 {sleepLogs.slice().sort((a, b) => b.date.localeCompare(a.date)).map((entry) => (
                   <View key={entry.id} style={styles.sleepLogItem}>
                     <View style={styles.sleepLogCopy}>
-                      <Text style={styles.eventListName}>{formatEventDay(entry.date)}</Text>
+                      <Text style={styles.eventListName}>{formatEventDay(entry.date, todayDate)}</Text>
                       <Text style={styles.eventListMeta}>{entry.sleepTime} → {entry.wakeTime}</Text>
                     </View>
                     <Pressable
@@ -514,7 +516,7 @@ const App = () => {
                       <View style={styles.eventListCopy}>
                         <Text style={styles.eventListName}>{meta.label}</Text>
                         <Text style={styles.eventListMeta}>
-                          {formatEventDay(event.date)} · {event.time}{event.durationHours ? ` · ${Math.round(event.durationHours * 60)} min` : ''}
+                          {formatEventDay(event.date, todayDate)} · {event.time}{event.durationHours ? ` · ${Math.round(event.durationHours * 60)} min` : ''}
                         </Text>
                       </View>
                       <Pressable
@@ -553,12 +555,14 @@ const CircadianGraph = ({
   events,
   sleepIntervals,
   startHour,
+  baseDate,
   width,
 }: {
   data: CircadianDatum[];
   events: CircadianEvent[];
   sleepIntervals: Interval[];
   startHour: number;
+  baseDate: string;
   width: number;
 }) => {
   const [visibleSeries, setVisibleSeries] = useState<Record<SeriesKey, boolean>>({
@@ -682,7 +686,7 @@ const CircadianGraph = ({
               />
             ) : null)}
             {events.map((event) => {
-              const hour = eventAbsoluteHour(event, startHour);
+              const hour = eventAbsoluteHour(event, startHour, baseDate);
               if (hour < 0 || hour > GRAPH_HOURS) return null;
               const x = graphXAtHour(hour);
               const meta = EVENT_META[event.type];
