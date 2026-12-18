@@ -131,9 +131,10 @@ export const clockHourToString = (hour: number): string => {
   return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
 };
 
-export const localDateString = (offsetDays = 0): string => {
-  const date = new Date();
-  date.setHours(12, 0, 0, 0);
+// Local calendar date of `now` (shifted by whole days), formatted YYYY-MM-DD.
+export const localDateString = (offsetDays = 0, now: Date = new Date()): string => {
+  const date = new Date(now.getTime());
+  date.setHours(12, 0, 0, 0); // noon avoids DST edge cases when shifting days
   date.setDate(date.getDate() + offsetDays);
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 };
@@ -267,12 +268,20 @@ export const sanitizeSleepLogs = (value: unknown): SleepLog[] => {
 };
 
 export const normalizeConfig = (value: unknown): AppConfig | null => {
-  if (!value || typeof value !== 'object') return null;
-  const candidate = value as Partial<AppConfig> & { wakeTime?: string; sleepDuration?: string };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as Partial<AppConfig> & { wakeTime?: unknown; sleepDuration?: unknown };
+  const hasKnownKey = ['schedule', 'sleepLogs', 'events', 'wakeTime', 'sleepDuration'].some((key) =>
+    Object.prototype.hasOwnProperty.call(candidate, key),
+  );
+  if (!hasKnownKey) return null;
   const legacyWake = typeof candidate.wakeTime === 'string' && parseClockTime(candidate.wakeTime) !== null
     ? candidate.wakeTime
     : DEFAULT_WAKE_TIME;
-  const rawDuration = typeof candidate.sleepDuration === 'string' ? Number(candidate.sleepDuration) : DEFAULT_SLEEP_DURATION;
+  const rawDuration = typeof candidate.sleepDuration === 'number'
+    ? candidate.sleepDuration
+    : typeof candidate.sleepDuration === 'string' && candidate.sleepDuration.trim() !== ''
+      ? Number(candidate.sleepDuration)
+      : DEFAULT_SLEEP_DURATION;
   const legacyDuration = Number.isFinite(rawDuration) && rawDuration >= 3 && rawDuration <= 14 ? rawDuration : DEFAULT_SLEEP_DURATION;
   return {
     schedule: sanitizeSchedule(candidate.schedule, legacyWake, legacyDuration),
@@ -324,12 +333,8 @@ export const calculateCircadianLevels = (
     return [{ start, end: start + (event.durationHours ?? 0.4) }];
   });
   const sleepIntervals = [...coreSleep, ...napIntervals];
-  const wakeTimes = Array.from({ length: 12 }, (_, index) => {
-    const wakeDay = index - 8;
-    const weekday = ((startWeekday + wakeDay) % 7 + 7) % 7;
-    const row = schedule[DAY_KEYS[weekday]];
-    return wakeDay * 24 + (parseClockTime(row.wakeTime) ?? 7) - startHour;
-  });
+  // Wake times follow the core sleep intervals so logged sleep shifts the cortisol pulse too.
+  const wakeTimes = coreSleep.map((interval) => interval.end);
   const lightEvents = events.filter((event) => event.type === 'light').map((event) => eventAbsoluteHour(event, startHour, baseDate));
 
   // Settle the homeostatic pressure state over the preceding week, then retain the next 48 hours.

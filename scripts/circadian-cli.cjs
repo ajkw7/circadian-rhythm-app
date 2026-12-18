@@ -6,6 +6,7 @@ const {
   calculateCircadianLevels,
   clockHourToString,
   createDefaultSchedule,
+  dateUtcValue,
   localDateString,
   normalizeConfig,
   parseClockTime,
@@ -62,13 +63,16 @@ function parseArgs(argv) {
     if (index + 1 >= argv.length) throw new Error(`Missing value after ${arg}`);
     options[option] = argv[++index];
   }
-  if (typeof options.sleepDuration === 'string') options.sleepDuration = Number(options.sleepDuration);
+  if (options.config === '') throw new Error('--config must be a file path');
+  if (options.output === '') throw new Error('--output must be a file path');
+  if (typeof options.sleepDuration === 'string') {
+    options.sleepDuration = options.sleepDuration.trim() === '' ? Number.NaN : Number(options.sleepDuration);
+  }
   if (!Number.isFinite(options.sleepDuration) || options.sleepDuration < 3 || options.sleepDuration > 14) {
     throw new Error('--sleep-duration must be between 3 and 14 hours');
   }
   if (!['csv', 'json'].includes(options.format)) throw new Error('--format must be csv or json');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(options.date)
-    || new Date(`${options.date}T00:00:00Z`).toISOString().slice(0, 10) !== options.date) {
+  if (dateUtcValue(options.date) === null) {
     throw new Error('--date must be a valid YYYY-MM-DD date');
   }
   if (parseClockTime(options.wake) === null) throw new Error('--wake must be a valid HH:MM time');
@@ -86,11 +90,17 @@ function loadConfig(options) {
   }
   const configPath = path.resolve(options.config);
   const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-  if (raw && Array.isArray(raw.events)) {
-    raw.events = raw.events.map((event) => ({
-      ...event,
-      date: typeof event.date === 'string' ? event.date : options.date,
-    }));
+  if (raw && !Array.isArray(raw) && Array.isArray(raw.events)) {
+    raw.events = raw.events.map((event) => (
+      event && typeof event === 'object' && !Array.isArray(event)
+        ? {
+            ...event,
+            date: typeof event.date === 'string' && dateUtcValue(event.date) !== null
+              ? event.date
+              : options.date,
+          }
+        : event
+    ));
   }
   const config = normalizeConfig(raw);
   if (!config) throw new Error('Config must be a JSON object with a schedule, events, or sleep logs');
