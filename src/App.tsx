@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Pressable,
   ScrollView,
   StatusBar as NativeStatusBar,
@@ -18,32 +19,45 @@ import {
   COLORS,
   DAY_KEYS,
   DAY_LABELS,
+  EVENT_DAY_OFFSETS,
   EVENT_META,
   GRAPH_HOURS,
-  LEGACY_STORAGE_KEYS,
+  MAX_SLEEP_DURATION,
   SCHEDULE_ORDER,
   SERIES_META,
+  STEPS_PER_HOUR,
   STORAGE_KEY,
+  backupStoredConfig,
   buildCoreSleepIntervals,
   calculateCircadianLevels,
   clamp,
   clockHourToString,
   createDefaultSchedule,
+  createNoSleepLog,
+  dateAtOffset,
+  elapsedHours,
+  elapsedHoursToday,
   eventAbsoluteHour,
   formatEventDay,
   formatTimeInput,
+  isCompleteRow,
+  keepCompleteRows,
+  loadStoredConfig,
   localDateString,
   makeId,
-  normalizeConfig,
   parseClockTime,
   sanitizeSchedule,
   sleepDurationFor,
 } from "./model";
+import { createBackup, parseBackup } from "./backup";
+import { pickBackupFile, saveBackupFile } from "./backupFiles";
 import type {
+  AppConfig,
   CircadianDatum,
   CircadianEvent,
   DayKey,
   DaySchedule,
+  EventDayOffset,
   EventType,
   Interval,
   SeriesKey,
@@ -77,16 +91,23 @@ const App = () => {
   const [sleepLogWake, setSleepLogWake] = useState('07:00');
   const [sleepLogError, setSleepLogError] = useState('');
   const [hasLoaded, setHasLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [clockNow, setClockNow] = useState(() => new Date());
   const [saveStatus, setSaveStatus] = useState<'saving' | 'saved' | 'error'>('saved');
   const [eventError, setEventError] = useState('');
   const [newEventType, setNewEventType] = useState<EventType>('caffeine');
   const [newEventTime, setNewEventTime] = useState('');
   const [newEventDuration, setNewEventDuration] = useState('');
-  const [newEventDayOffset, setNewEventDayOffset] = useState<0 | 1>(0);
+  const [newEventDayOffset, setNewEventDayOffset] = useState<EventDayOffset>(0);
+  const [backupMessage, setBackupMessage] = useState<{ text: string; failed: boolean } | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const loadedRef = useRef<AppConfig>({ schedule, sleepLogs, events });
+  const completeScheduleRef = useRef<SleepSchedule>(schedule);
+  const needsBackupRef = useRef(false);
+  const resetRequestedRef = useRef(false);
   const todayWeekday = clockNow.getDay();
-  const startHour = clockNow.getHours() + clockNow.getMinutes() / 60;
+  const startHour = elapsedHoursToday(clockNow);
   const todayDate = localDateString(0, clockNow); // same instant as todayWeekday/startHour
 
   useEffect(() => {
@@ -97,27 +118,20 @@ const App = () => {
   useEffect(() => {
     let isMounted = true;
     const load = async () => {
-      try {
-        let parsed = await AsyncStorage.getItem(STORAGE_KEY);
-        if (!parsed) {
-          for (const legacyKey of LEGACY_STORAGE_KEYS) {
-            parsed = await AsyncStorage.getItem(legacyKey);
-            if (parsed) break;
-          }
-        }
-        if (parsed) {
-          const config = normalizeConfig(JSON.parse(parsed));
-          if (config && isMounted) {
-            setSchedule(config.schedule);
-            setSleepLogs(config.sleepLogs);
-            setEvents(config.events);
-          }
-        }
-      } catch {
-        // Corrupt or unavailable saved data should not prevent a fresh start.
-      } finally {
-        if (isMounted) setHasLoaded(true);
+      const { config, failed } = await loadStoredConfig(AsyncStorage);
+      // Retried before the first save if it fails here.
+      if (failed) await backupStoredConfig(AsyncStorage).catch(() => undefined);
+      if (!isMounted) return;
+      if (config) {
+        loadedRef.current = config;
+        completeScheduleRef.current = config.schedule;
+        setSchedule(config.schedule);
+        setSleepLogs(config.sleepLogs);
+        setEvents(config.events);
       }
+      needsBackupRef.current = failed;
+      setLoadFailed(failed);
+      setHasLoaded(true);
     };
     load();
     return () => { isMounted = false; };
@@ -125,14 +139,28 @@ const App = () => {
 
   useEffect(() => {
     if (!hasLoaded) return;
-    const snapshot = JSON.stringify({ schedule, sleepLogs, events });
+    const loaded = loadedRef.current;
+    if (loadFailed && schedule === loaded.schedule && sleepLogs === loaded.sleepLogs && events === loaded.events) {
+      setSaveStatus('error');
+      return;
+    }
+    completeScheduleRef.current = keepCompleteRows(schedule, completeScheduleRef.current);
+    const snapshot = JSON.stringify({ schedule: completeScheduleRef.current, sleepLogs, events });
     setSaveStatus('saving');
     saveQueueRef.current = saveQueueRef.current
       .catch(() => undefined)
-      .then(() => AsyncStorage.setItem(STORAGE_KEY, snapshot))
-      .then(() => setSaveStatus('saved'))
+      .then(async () => {
+        if (needsBackupRef.current) {
+          await backupStoredConfig(AsyncStorage).catch((error: unknown) => {
+            if (!resetRequestedRef.current) throw error;
+          });
+          needsBackupRef.current = false;
+        }
+        await AsyncStorage.setItem(STORAGE_KEY, snapshot);
+      })
+      .then(() => { setSaveStatus('saved'); setLoadFailed(false); })
       .catch(() => setSaveStatus('error'));
-  }, [hasLoaded, schedule, sleepLogs, events]);
+  }, [hasLoaded, loadFailed, schedule, sleepLogs, events]);
 
   const safeSchedule = useMemo(() => sanitizeSchedule(schedule), [schedule]);
   const invalidDay = SCHEDULE_ORDER.find((day) => {
@@ -140,7 +168,7 @@ const App = () => {
     return !row || sleepDurationFor(row) === null;
   });
   const scheduleError = invalidDay
-    ? `Check ${DAY_LABELS[invalidDay].toLowerCase()}: sleep start and wake time must define a 3–14 hour sleep period.`
+    ? `Check ${DAY_LABELS[invalidDay].toLowerCase()}: sleep start and wake time must differ and be at most ${MAX_SLEEP_DURATION} hours apart.`
     : '';
 
   const model = useMemo(
@@ -151,6 +179,7 @@ const App = () => {
     () => [...events].sort((a, b) => eventAbsoluteHour(a, startHour, todayDate) - eventAbsoluteHour(b, startHour, todayDate)),
     [events, startHour, todayDate],
   );
+  const hasUnsavedRow = SCHEDULE_ORDER.some((day) => !isCompleteRow(schedule[day]));
   const chartWidth = Math.max(240, Math.min(700, windowWidth - 78));
 
   const updateSleepTime = (day: DayKey, field: keyof DaySchedule, value: string) => {
@@ -161,20 +190,88 @@ const App = () => {
     }));
   };
 
+  // Pads "7:00" to "07:00" once the user leaves the field, which marks the time as finished.
+  const finishSleepTime = (day: DayKey, field: keyof DaySchedule) => {
+    const hour = parseClockTime(schedule[day][field]);
+    if (hour !== null && schedule[day][field].length < 5) {
+      setSchedule((previous) => ({
+        ...previous,
+        [day]: { ...previous[day], [field]: clockHourToString(hour) },
+      }));
+    }
+  };
+
+  const resetSavedData = () => {
+    resetRequestedRef.current = true;
+    setSchedule(createDefaultSchedule());
+    setSleepLogs([]);
+    setEvents([]);
+  };
+
+  const runBackupTask = async (task: () => Promise<void>) => {
+    setBackupBusy(true);
+    setBackupMessage(null);
+    try {
+      await task();
+    } catch (error) {
+      setBackupMessage({ text: error instanceof Error ? error.message : String(error), failed: true });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const exportData = () => runBackupTask(async () => {
+    // Half-typed schedule rows are exported as they were last saved.
+    const complete = keepCompleteRows(schedule, completeScheduleRef.current);
+    const name = await saveBackupFile(createBackup({ schedule: complete, sleepLogs, events }));
+    if (name) setBackupMessage({ text: `Exported to ${name}.`, failed: false });
+  });
+
+  const importData = () => runBackupTask(async () => {
+    const text = await pickBackupFile();
+    if (text === null) return;
+    const result = parseBackup(text);
+    if (!result.ok) {
+      setBackupMessage({ text: `Nothing was imported. ${result.error}`, failed: true });
+      return;
+    }
+    const { config, exportedAt } = result;
+    Alert.alert(
+      'Replace your data?',
+      `The backup from ${localDateString(0, new Date(exportedAt))} has ${config.sleepLogs.length} sleep logs and ${config.events.length} events. It replaces your sleep pattern, ${sleepLogs.length} sleep logs and ${events.length} events. This cannot be undone.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Replace',
+          style: 'destructive',
+          onPress: () => {
+            setSchedule(config.schedule);
+            setSleepLogs(config.sleepLogs);
+            setEvents(config.events);
+            setBackupMessage({ text: 'Backup imported.', failed: false });
+          },
+        },
+      ],
+    );
+  });
+
+  const saveSleepLog = (log: SleepLog) => {
+    setSleepLogs((previous) => [
+      ...previous.filter((entry) => entry.date !== log.date),
+      log,
+    ].sort((a, b) => a.date.localeCompare(b.date)));
+    setSleepLogError('');
+  };
+
   const addSleepLog = () => {
     const start = parseClockTime(sleepLogStart);
     const wake = parseClockTime(sleepLogWake);
-    const duration = start === null || wake === null ? null : ((wake - start) % 24 + 24) % 24;
-    if (start === null || wake === null || duration === null || duration < 3 || duration > 14) {
-      setSleepLogError('Enter valid 24-hour times that define 3–14 hours of sleep.');
+    if (start === null || wake === null || sleepDurationFor({ sleepTime: sleepLogStart, wakeTime: sleepLogWake }) === null) {
+      setSleepLogError(`Enter two different 24-hour times, at most ${MAX_SLEEP_DURATION} hours apart. For a night without sleep, use the button below.`);
       return;
     }
     const date = localDateString(sleepLogDateOffset);
-    setSleepLogs((previous) => [
-      ...previous.filter((entry) => entry.date !== date),
-      { id: makeId(), date, sleepTime: clockHourToString(start), wakeTime: clockHourToString(wake) },
-    ].sort((a, b) => a.date.localeCompare(b.date)));
-    setSleepLogError('');
+    saveSleepLog({ id: makeId(), date, sleepTime: clockHourToString(start), wakeTime: clockHourToString(wake) });
   };
 
   const removeSleepLog = (id: string) => setSleepLogs((previous) => previous.filter((entry) => entry.id !== id));
@@ -261,12 +358,24 @@ const App = () => {
               <Text style={styles.brandName}>Circadian</Text>
             </View>
             <View style={styles.saveIndicator}>
-              <View style={[styles.saveDot, saveStatus === 'error' && styles.saveDotError]} />
+              <View style={[styles.saveDot, (saveStatus === 'error' || hasUnsavedRow) && styles.saveDotError]} />
               <Text style={styles.saveText}>
-                {saveStatus === 'saving' ? 'Saving' : saveStatus === 'error' ? 'Not saved' : 'Saved'}
+                {saveStatus === 'error' || hasUnsavedRow ? 'Not saved' : saveStatus === 'saving' ? 'Saving' : 'Saved'}
               </Text>
             </View>
           </View>
+
+          {loadFailed ? (
+            <View style={styles.card} accessibilityRole="alert">
+              <Text style={styles.sectionTitle}>Your saved data could not be read</Text>
+              <Text style={styles.errorText}>
+                Older saved data or the defaults are shown instead. Nothing is saved over the unreadable data until you make a change or reset, and a copy of it is kept on this device when possible.
+              </Text>
+              <Pressable onPress={resetSavedData} accessibilityRole="button" style={styles.secondaryButton}>
+                <Text style={styles.secondaryButtonText}>Reset to defaults</Text>
+              </Pressable>
+            </View>
+          ) : null}
 
           <View style={styles.introBlock}>
             <Text style={styles.heroTitle}>Your daily rhythm</Text>
@@ -299,7 +408,7 @@ const App = () => {
                         const date = localDateString(offset);
                         const existing = sleepLogs.find((entry) => entry.date === date);
                         const weekday = new Date(`${date}T12:00:00`).getDay();
-                        const row = existing ?? safeSchedule[DAY_KEYS[weekday]];
+                        const row = existing && !existing.noSleep ? existing : safeSchedule[DAY_KEYS[weekday]];
                         setSleepLogStart(row.sleepTime);
                         setSleepLogWake(row.wakeTime);
                         setSleepLogError('');
@@ -350,13 +459,21 @@ const App = () => {
             <Pressable onPress={addSleepLog} accessibilityRole="button" style={styles.secondaryButton}>
               <Text style={styles.secondaryButtonText}>Save sleep log</Text>
             </Pressable>
+            <Pressable
+              onPress={() => saveSleepLog(createNoSleepLog(localDateString(sleepLogDateOffset)))}
+              accessibilityRole="button"
+              accessibilityLabel={`Log no sleep in the night before ${sleepLogDateOffset === 0 ? 'today' : 'yesterday'}`}
+              style={styles.secondaryButton}
+            >
+              <Text style={styles.secondaryButtonText}>I did not sleep that night</Text>
+            </Pressable>
             {sleepLogs.length > 0 ? (
               <View style={styles.sleepLogList}>
                 {sleepLogs.slice().sort((a, b) => b.date.localeCompare(a.date)).map((entry) => (
                   <View key={entry.id} style={styles.sleepLogItem}>
                     <View style={styles.sleepLogCopy}>
                       <Text style={styles.eventListName}>{formatEventDay(entry.date, todayDate)}</Text>
-                      <Text style={styles.eventListMeta}>{entry.sleepTime} → {entry.wakeTime}</Text>
+                      <Text style={styles.eventListMeta}>{entry.noSleep ? 'No sleep' : `${entry.sleepTime} → ${entry.wakeTime}`}</Text>
                     </View>
                     <Pressable
                       accessibilityRole="button"
@@ -385,6 +502,7 @@ const App = () => {
                       <TextInput
                         value={schedule[day]?.sleepTime ?? ''}
                         onChangeText={(value) => updateSleepTime(day, 'sleepTime', value)}
+                        onBlur={() => finishSleepTime(day, 'sleepTime')}
                         style={styles.dayTimeInput}
                         keyboardType="number-pad"
                         placeholder="23:00"
@@ -400,6 +518,7 @@ const App = () => {
                       <TextInput
                         value={schedule[day]?.wakeTime ?? ''}
                         onChangeText={(value) => updateSleepTime(day, 'wakeTime', value)}
+                        onBlur={() => finishSleepTime(day, 'wakeTime')}
                         style={styles.dayTimeInput}
                         keyboardType="number-pad"
                         placeholder="07:00"
@@ -418,7 +537,7 @@ const App = () => {
               ))}
             </View>
             {scheduleError ? <Text style={styles.errorText}>{scheduleError}</Text> : null}
-            <Text style={styles.fieldHint}>Times use the 24-hour clock. A sleep period can cross midnight and must be 3–14 hours.</Text>
+            <Text style={styles.fieldHint}>Times use the 24-hour clock. A sleep period can cross midnight and can be up to {MAX_SLEEP_DURATION} hours. Log a night without sleep under “Log actual sleep”.</Text>
           </View>
 
           <View style={styles.card}>
@@ -445,7 +564,7 @@ const App = () => {
               <View style={styles.fieldColumn}>
                 <Text style={styles.fieldLabel}>Day</Text>
                 <View style={styles.dayChoiceRow}>
-                  {([0, 1] as const).map((offset) => (
+                  {EVENT_DAY_OFFSETS.map((offset) => (
                     <Pressable
                       key={offset}
                       onPress={() => setNewEventDayOffset(offset)}
@@ -454,7 +573,7 @@ const App = () => {
                       style={[styles.dayChoice, newEventDayOffset === offset && styles.dayChoiceSelected]}
                     >
                       <Text style={[styles.dayChoiceText, newEventDayOffset === offset && styles.dayChoiceTextSelected]}>
-                        {offset === 0 ? 'Today' : 'Tomorrow'}
+                        {offset === -1 ? 'Yesterday' : offset === 0 ? 'Today' : 'Tomorrow'}
                       </Text>
                     </Pressable>
                   ))}
@@ -535,6 +654,22 @@ const App = () => {
             ) : (
               <Text style={styles.emptyTimelineText}>No events added yet.</Text>
             )}
+          </View>
+
+          <View style={styles.card}>
+            <SectionHeading title="Back up your data" detail="Export your sleep pattern, sleep logs and events to a file, or restore them from one." />
+            <Pressable onPress={exportData} disabled={backupBusy} accessibilityRole="button" style={styles.secondaryButton}>
+              <Text style={styles.secondaryButtonText}>Export to a file</Text>
+            </Pressable>
+            <Pressable onPress={importData} disabled={backupBusy} accessibilityRole="button" style={styles.secondaryButton}>
+              <Text style={styles.secondaryButtonText}>Import from a file</Text>
+            </Pressable>
+            {backupMessage ? (
+              <Text style={backupMessage.failed ? styles.errorText : styles.fieldHint} accessibilityLiveRegion="polite">{backupMessage.text}</Text>
+            ) : null}
+            {loadFailed ? (
+              <Text style={styles.fieldHint}>An export contains the data shown here, not the saved data that could not be read.</Text>
+            ) : null}
           </View>
 
           <View style={styles.disclaimerCard}>
@@ -671,7 +806,7 @@ const CircadianGraph = ({
                 </SvgText>
               </React.Fragment>
             ))}
-            {[24 - (startHour % 24), 48 - (startHour % 24)].filter((hour) => hour > 0 && hour < GRAPH_HOURS).map((hour) => (
+            {[1, 2, 3].map((day) => elapsedHours(dateAtOffset(baseDate, day), 0, baseDate) - startHour).filter((hour) => hour > 0 && hour < GRAPH_HOURS).map((hour) => (
               <Line key={`day-boundary-${hour}`} x1={graphXAtHour(hour)} y1={top} x2={graphXAtHour(hour)} y2={top + plotHeight} stroke="#CBD2DE" strokeDasharray="3 4" strokeWidth="1" />
             ))}
             {ALL_SERIES.map((key) => visibleSeries[key] ? (
@@ -724,7 +859,7 @@ const CircadianGraph = ({
                 fontSize="8"
                 fill="#738097"
               >
-                {clockHourToString(startHour + hour).slice(0, 2)}
+                {clockHourToString((data[hour * STEPS_PER_HOUR] ?? data[data.length - 1]).clockHour).slice(0, 2)}
               </SvgText>
             ))}
           </Svg>
