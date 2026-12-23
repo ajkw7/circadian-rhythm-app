@@ -3,14 +3,17 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {
+  MAX_SLEEP_DURATION,
   calculateCircadianLevels,
   clockHourToString,
   createDefaultSchedule,
   dateUtcValue,
+  elapsedHours,
   localDateString,
   normalizeConfig,
   parseClockTime,
 } = require('../build-cli/model.js');
+const { isBackup, parseBackup } = require('../build-cli/backup.js');
 
 function usage() {
   return `Usage: npm run cli -- [options]
@@ -19,13 +22,16 @@ Calculate the app's illustrative 48-hour curves and write CSV or JSON.
 
 Options:
   --wake HH:MM              Daily wake time (default: 07:00)
-  --sleep-duration HOURS    Daily sleep duration from 3 to 14 (default: 8)
+  --sleep-duration HOURS    Daily sleep duration, above 0 and up to 14 (default: 8)
   --date YYYY-MM-DD         First day of the curve (default: today)
   --time HH:MM              Start time on that day (default: 00:00)
-  --config FILE              App configuration JSON, including schedule/events/logs
+  --config FILE              Backup exported from the app, or a JSON object with
+                             schedule/events/sleepLogs
   --format csv|json          Output format (default: csv)
   --output FILE              Output file (default: stdout)
   --help                     Show this help
+
+Times are local. Set the TZ environment variable to use another time zone.
 
 Example:
   npm run cli -- --wake 07:00 --sleep-duration 8 --date 2026-12-16 --time 06:00 --output curve.csv
@@ -68,8 +74,8 @@ function parseArgs(argv) {
   if (typeof options.sleepDuration === 'string') {
     options.sleepDuration = options.sleepDuration.trim() === '' ? Number.NaN : Number(options.sleepDuration);
   }
-  if (!Number.isFinite(options.sleepDuration) || options.sleepDuration < 3 || options.sleepDuration > 14) {
-    throw new Error('--sleep-duration must be between 3 and 14 hours');
+  if (!Number.isFinite(options.sleepDuration) || options.sleepDuration * 60 < 1 || options.sleepDuration > MAX_SLEEP_DURATION) {
+    throw new Error('--sleep-duration must be between 1 minute and 14 hours');
   }
   if (!['csv', 'json'].includes(options.format)) throw new Error('--format must be csv or json');
   if (dateUtcValue(options.date) === null) {
@@ -89,7 +95,13 @@ function loadConfig(options) {
     };
   }
   const configPath = path.resolve(options.config);
-  const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  const text = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
+  const raw = JSON.parse(text);
+  if (isBackup(raw)) {
+    const backup = parseBackup(text);
+    if (!backup.ok) throw new Error(`Cannot use the backup: ${backup.error}`);
+    return backup.config;
+  }
   if (raw && !Array.isArray(raw) && Array.isArray(raw.events)) {
     raw.events = raw.events.map((event) => (
       event && typeof event === 'object' && !Array.isArray(event)
@@ -131,7 +143,7 @@ function main() {
       return 0;
     }
     const config = loadConfig(options);
-    const startHour = parseClockTime(options.time);
+    const startHour = elapsedHours(options.date, parseClockTime(options.time), options.date);
     const [year, month, day] = options.date.split('-').map(Number);
     const startWeekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
     const { data } = calculateCircadianLevels(

@@ -3,6 +3,7 @@ export const DEFAULT_WAKE_TIME = '07:00';
 export const DEFAULT_SLEEP_DURATION = 8;
 export const STORAGE_KEY = 'circadian-rhythm-config-v4';
 export const LEGACY_STORAGE_KEYS = ['circadian-rhythm-config-v3', 'circadian-rhythm-config-v2'];
+export const BACKUP_STORAGE_KEY = `${STORAGE_KEY}-backup`;
 export const STEPS_PER_HOUR = 12;
 export const HOURS_PER_DAY = 24;
 export const GRAPH_HOURS = 48;
@@ -30,6 +31,11 @@ export const DAY_LABELS: Record<DayKey, string> = {
 
 // These are deliberately presented as educational model parameters rather than clinical thresholds.
 
+// Days an event can be logged for, relative to today. Yesterday matters after midnight.
+export const EVENT_DAY_OFFSETS = [-1, 0, 1] as const;
+export type EventDayOffset = typeof EVENT_DAY_OFFSETS[number];
+export const MAX_SLEEP_DURATION = 14;
+
 export type EventType = 'nap' | 'food' | 'caffeine' | 'exercise' | 'light';
 export type EventMeta = {
   label: string;
@@ -47,7 +53,8 @@ export type CircadianEvent = {
   date: string;
   durationHours?: number;
 };
-export type SleepLog = { id: string; date: string; sleepTime: string; wakeTime: string };
+// `noSleep` marks the night before `date` as sleepless; its times are empty.
+export type SleepLog = { id: string; date: string; sleepTime: string; wakeTime: string; noSleep?: true };
 export type Interval = { start: number; end: number };
 export type SeriesKey = 'alertness' | 'sleepPressure' | 'melatonin';
 export type CircadianDatum = {
@@ -169,8 +176,29 @@ export const dateOffsetFrom = (date: string, baseDate: string): number => {
   return stamp === null || baseStamp === null ? 0 : Math.round((stamp - baseStamp) / 86400000);
 };
 
+// The instant a local wall clock shows `clockHour` on `date`. A time skipped by a daylight-saving change
+// moves forward by the skipped hour; a repeated time means its first occurrence.
+const localInstant = (date: string, clockHour: number): number => {
+  const [year, month, day] = date.split('-').map(Number);
+  const minutes = Math.round(clockHour * 60);
+  return new Date(year, month - 1, day, Math.floor(minutes / 60), minutes % 60).getTime();
+};
+
+// Hours that really pass between the start of `baseDate` and a local clock time on `date`. Days with a
+// daylight-saving change are 23 or 25 hours long. The model runs on these hours, not on clock hours.
+export const elapsedHours = (date: string, clockHour: number, baseDate: string): number => {
+  const valid = dateUtcValue(date) !== null && dateUtcValue(baseDate) !== null;
+  return valid ? (localInstant(date, clockHour) - localInstant(baseDate, 0)) / 3600000 : clockHour;
+};
+
+// Hours since the start of the local day, to the minute. Unlike the clock time, this tells the two
+// passes through a repeated hour apart.
+export const elapsedHoursToday = (now: Date): number =>
+  Math.floor((now.getTime() - localInstant(localDateString(0, now), 0)) / 60000) / 60;
+
+// `startHour` here and below is counted in elapsed hours since the start of `baseDate`.
 export const eventAbsoluteHour = (event: CircadianEvent, startHour = 0, baseDate = localDateString()): number =>
-  dateOffsetFrom(event.date, baseDate) * 24 + (parseClockTime(event.time) ?? 0) - startHour;
+  elapsedHours(event.date, parseClockTime(event.time) ?? 0, baseDate) - startHour;
 
 export const formatEventDay = (date: string, baseDate = localDateString()): string => {
   const offset = dateOffsetFrom(date, baseDate);
@@ -198,7 +226,8 @@ export const sleepDurationFor = (entry: DaySchedule): number | null => {
   const wake = parseClockTime(entry.wakeTime);
   if (bedtime === null || wake === null) return null;
   const duration = ((wake - bedtime) % 24 + 24) % 24;
-  return duration >= 3 && duration <= 14 ? duration : null;
+  // Equal times could mean no sleep or a full day, so they are not accepted; see SleepLog.noSleep.
+  return duration > 0 && duration <= MAX_SLEEP_DURATION ? duration : null;
 };
 
 export const sanitizeSchedule = (value: unknown, legacyWake?: string, legacyDuration?: number): SleepSchedule => {
@@ -247,13 +276,19 @@ export const sanitizeEvents = (value: unknown): CircadianEvent[] => {
   });
 };
 
+export const createNoSleepLog = (date: string, id = makeId()): SleepLog =>
+  ({ id, date, sleepTime: '', wakeTime: '', noSleep: true });
+
 export const sanitizeSleepLogs = (value: unknown): SleepLog[] => {
   if (!Array.isArray(value)) return [];
   return value.flatMap((entry): SleepLog[] => {
     if (!entry || typeof entry !== 'object') return [];
     const candidate = entry as Partial<SleepLog>;
-    if (typeof candidate.date !== 'string' || dateUtcValue(candidate.date) === null
-      || typeof candidate.sleepTime !== 'string' || typeof candidate.wakeTime !== 'string') return [];
+    if (typeof candidate.date !== 'string' || dateUtcValue(candidate.date) === null) return [];
+    if (candidate.noSleep === true) {
+      return [createNoSleepLog(candidate.date, typeof candidate.id === 'string' && candidate.id ? candidate.id : makeId())];
+    }
+    if (typeof candidate.sleepTime !== 'string' || typeof candidate.wakeTime !== 'string') return [];
     const parsedSleep = parseClockTime(candidate.sleepTime);
     const parsedWake = parseClockTime(candidate.wakeTime);
     if (parsedSleep === null || parsedWake === null) return [];
@@ -282,12 +317,85 @@ export const normalizeConfig = (value: unknown): AppConfig | null => {
     : typeof candidate.sleepDuration === 'string' && candidate.sleepDuration.trim() !== ''
       ? Number(candidate.sleepDuration)
       : DEFAULT_SLEEP_DURATION;
-  const legacyDuration = Number.isFinite(rawDuration) && rawDuration >= 3 && rawDuration <= 14 ? rawDuration : DEFAULT_SLEEP_DURATION;
+  const legacyDuration = Number.isFinite(rawDuration) && rawDuration * 60 >= 1 && rawDuration <= MAX_SLEEP_DURATION ? rawDuration : DEFAULT_SLEEP_DURATION;
   return {
     schedule: sanitizeSchedule(candidate.schedule, legacyWake, legacyDuration),
     sleepLogs: sanitizeSleepLogs(candidate.sleepLogs),
     events: sanitizeEvents(candidate.events),
   };
+};
+
+export type ConfigStorage = {
+  getItem: (key: string) => Promise<string | null>;
+  setItem: (key: string, value: string) => Promise<void>;
+};
+
+// Loads the newest readable config. `failed` means at least one stored value could not be read,
+// so the caller must not save over it without the user's involvement.
+export const loadStoredConfig = async (
+  storage: ConfigStorage,
+): Promise<{ config: AppConfig | null; failed: boolean }> => {
+  let failed = false;
+  for (const key of [STORAGE_KEY, ...LEGACY_STORAGE_KEYS]) {
+    try {
+      const raw = await storage.getItem(key);
+      if (!raw) continue;
+      const config = normalizeConfig(JSON.parse(raw));
+      if (config) return { config, failed };
+      failed = true;
+    } catch {
+      failed = true;
+    }
+  }
+  return { config: null, failed };
+};
+
+// Copies the raw stored value aside. Rejects if that is impossible, so callers can avoid overwriting it.
+export const backupStoredConfig = async (storage: ConfigStorage): Promise<void> => {
+  const raw = await storage.getItem(STORAGE_KEY);
+  if (raw) await storage.setItem(BACKUP_STORAGE_KEY, raw);
+};
+
+// A row is complete once both times are full HH:MM values. While typing or deleting, "22:30" passes
+// through "2:23", which parses but is not what the user meant.
+export const isCompleteRow = (row: DaySchedule | undefined): row is DaySchedule =>
+  row !== undefined && row.sleepTime.length === 5 && row.wakeTime.length === 5 && sleepDurationFor(row) !== null;
+
+export const keepCompleteRows = (schedule: SleepSchedule, lastComplete: SleepSchedule): SleepSchedule =>
+  DAY_KEYS.reduce((result, day) => {
+    result[day] = isCompleteRow(schedule[day]) ? schedule[day] : lastComplete[day];
+    return result;
+  }, {} as SleepSchedule);
+
+type Night = Interval & { slept: boolean };
+
+// A night logged as sleepless keeps the usual weekday times, which still set the body-clock signals.
+const buildNights = (
+  schedule: SleepSchedule,
+  startWeekday: number,
+  sleepLogs: SleepLog[],
+  firstWakeDay: number,
+  lastWakeDay: number,
+  baseDate: string,
+): Night[] => {
+  const nights: Night[] = [];
+  for (let wakeDay = firstWakeDay; wakeDay <= lastWakeDay; wakeDay += 1) {
+    const weekday = ((startWeekday + wakeDay) % 7 + 7) % 7;
+    const date = dateAtOffset(baseDate, wakeDay);
+    const loggedSleep = sleepLogs.find((entry) => entry.date === date);
+    const slept = !loggedSleep?.noSleep;
+    const row = loggedSleep && slept ? loggedSleep : schedule[DAY_KEYS[weekday]];
+    const duration = sleepDurationFor(row) ?? DEFAULT_SLEEP_DURATION;
+    const wakeHour = parseClockTime(row.wakeTime) ?? 7;
+    const end = elapsedHours(date, wakeHour, baseDate);
+    const bedHour = wakeHour - duration;
+    const start = bedHour < 0
+      ? elapsedHours(dateAtOffset(date, -1), bedHour + 24, baseDate)
+      : elapsedHours(date, bedHour, baseDate);
+    // A short sleep around a skipped hour can otherwise start after it ends.
+    nights.push({ start: Math.min(start, end), end, slept });
+  }
+  return nights;
 };
 
 export const buildCoreSleepIntervals = (
@@ -297,19 +405,10 @@ export const buildCoreSleepIntervals = (
   firstWakeDay = -8,
   lastWakeDay = 3,
   baseDate = localDateString(),
-): Interval[] => {
-  const intervals: Interval[] = [];
-  for (let wakeDay = firstWakeDay; wakeDay <= lastWakeDay; wakeDay += 1) {
-    const weekday = ((startWeekday + wakeDay) % 7 + 7) % 7;
-    const date = dateAtOffset(baseDate, wakeDay);
-    const loggedSleep = sleepLogs.find((entry) => entry.date === date);
-    const row = loggedSleep ?? schedule[DAY_KEYS[weekday]];
-    const duration = sleepDurationFor(row) ?? DEFAULT_SLEEP_DURATION;
-    const wakeAt = wakeDay * 24 + (parseClockTime(row.wakeTime) ?? 7);
-    intervals.push({ start: wakeAt - duration, end: wakeAt });
-  }
-  return intervals;
-};
+): Interval[] =>
+  buildNights(schedule, startWeekday, sleepLogs, firstWakeDay, lastWakeDay, baseDate)
+    .filter((night) => night.slept)
+    .map(({ start, end }) => ({ start, end }));
 
 export const localPulse = (time: number, peakAt: number, sigmaBefore: number, sigmaAfter: number): number => {
   const delta = time - peakAt;
@@ -325,17 +424,19 @@ export const calculateCircadianLevels = (
   startHour: number,
   baseDate = localDateString(),
 ): { data: CircadianDatum[]; sleepIntervals: Interval[] } => {
-  const coreSleep = buildCoreSleepIntervals(schedule, startWeekday, sleepLogs, -8, 3, baseDate)
-    .map((interval) => ({ start: interval.start - startHour, end: interval.end - startHour }));
-  const napIntervals = events.flatMap((event): Interval[] => {
+  const nights = buildNights(schedule, startWeekday, sleepLogs, -8, 3, baseDate)
+    .map((night) => ({ ...night, start: night.start - startHour, end: night.end - startHour }));
+  const coreSleep = nights.filter((night) => night.slept).map(({ start, end }): Interval => ({ start, end }));
+  const timedEvents = events.map((event) => ({ event, at: eventAbsoluteHour(event, startHour, baseDate) }));
+  const napIntervals = timedEvents.flatMap(({ event, at }): Interval[] => {
     if (event.type !== 'nap') return [];
-    const start = eventAbsoluteHour(event, startHour, baseDate);
-    return [{ start, end: start + (event.durationHours ?? 0.4) }];
+    return [{ start: at, end: at + (event.durationHours ?? 0.4) }];
   });
   const sleepIntervals = [...coreSleep, ...napIntervals];
-  // Wake times follow the core sleep intervals so logged sleep shifts the cortisol pulse too.
-  const wakeTimes = coreSleep.map((interval) => interval.end);
-  const lightEvents = events.filter((event) => event.type === 'light').map((event) => eventAbsoluteHour(event, startHour, baseDate));
+  // Wake times follow the nights so logged sleep shifts the cortisol pulse too.
+  const wakeTimes = nights.map((night) => night.end);
+  const lightEvents = timedEvents.filter(({ event }) => event.type === 'light').map(({ at }) => at);
+  const baseInstant = localInstant(dateUtcValue(baseDate) === null ? localDateString() : baseDate, 0);
 
   // Settle the homeostatic pressure state over the preceding week, then retain the next 48 hours.
   let pressure = S_RESIDUAL;
@@ -353,8 +454,9 @@ export const calculateCircadianLevels = (
 
   const data = Array.from({ length: TOTAL_STEPS + 1 }, (_, index): CircadianDatum => {
     const time = index / STEPS_PER_HOUR;
-    const clockHour = ((startHour + time) % 24 + 24) % 24;
-    const dayOffset = Math.floor((startHour + time) / 24);
+    const instant = new Date(baseInstant + Math.round((startHour + time) * 3600000));
+    const clockHour = instant.getHours() + instant.getMinutes() / 60;
+    const dayOffset = dateOffsetFrom(localDateString(0, instant), localDateString(0, new Date(baseInstant)));
     const asleep = sleepIntervals.some((interval) => time >= interval.start && time < interval.end);
     const pressureValue = clamp((outputPressure[index] ?? S_RESIDUAL) / S_SATURATION * 100, 0, 100);
 
@@ -363,8 +465,8 @@ export const calculateCircadianLevels = (
     );
     const cortisol = clamp(cortisolPulse * 100, 0, 100);
 
-    const melatoninPulse = coreSleep.reduce((largest, interval) => {
-      const midpoint = (interval.start + interval.end) / 2;
+    const melatoninPulse = nights.reduce((largest, night) => {
+      const midpoint = (night.start + night.end) / 2;
       return Math.max(largest, localPulse(time, midpoint, 3, 1.8));
     }, 0);
     let melatonin = clamp(melatoninPulse * 100, 0, 100);
@@ -379,8 +481,8 @@ export const calculateCircadianLevels = (
     let caffeineLift = 0;
     let mealDip = 0;
     let exerciseLift = 0;
-    events.forEach((event) => {
-      const elapsed = time - eventAbsoluteHour(event, startHour, baseDate);
+    timedEvents.forEach(({ event, at }) => {
+      const elapsed = time - at;
       if (elapsed < 0) return;
       if (event.type === 'caffeine' && elapsed <= 12) {
         caffeineLift += 14 * Math.exp(-elapsed / 3.5);
