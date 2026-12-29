@@ -8,7 +8,6 @@
     "start": "expo start",
     "android": "expo start --android",
     "ios": "expo start --ios",
-    "web": "expo start --web",
     "lint": "oxlint --deny-warnings",
     "typecheck": "tsc --noEmit",
     "build:cli": "tsc -p tsconfig.cli.json",

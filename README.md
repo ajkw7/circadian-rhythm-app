@@ -8,7 +8,7 @@ Plots 48-hour `alertness`, `sleepPressure`, and `melatonin` curves with weekly s
 
 ```sh
 npm install
-npm start             # Expo dev server (also: npm run android | ios | web)
+npm start             # Expo dev server (also: npm run android | ios)
 npm run assets        # redraw the icon and splash images in assets/
 ```
 
